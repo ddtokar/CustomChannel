@@ -59,3 +59,45 @@ Worker ──► Infrastructure ──► Application ──► Domain
   привязанный service account без файла ключа.
 
 Никогда не коммитьте пароли, токены, service account JSON и `.env` с секретами.
+
+## Локальный PostgreSQL
+
+Worker сохраняет каждое полученное сообщение (`message_id`, `text`) в таблицу `received_messages`
+через `IReceivedMessageRepository` (Dapper + Npgsql). Схема — `init.sql` в корне репозитория.
+
+### Запуск
+
+Пароль не хранится в репозитории. Задайте его в текущей сессии PowerShell (или в локальном `.env`
+рядом с `docker-compose.yml` — файл игнорируется Git) и запустите контейнер из корня репозитория:
+
+```powershell
+$env:POSTGRES_PASSWORD = "<ваш-локальный-пароль>"
+docker compose up -d postgres
+docker compose ps                     # статус контейнера
+docker compose logs postgres          # при первом старте в логе видно выполнение 001-init.sql
+docker compose exec postgres psql -U customchannel -d customchannel -c "\d received_messages"
+```
+
+### Когда применяется `init.sql`
+
+`init.sql` смонтирован в `/docker-entrypoint-initdb.d`. Образ postgres выполняет такие скрипты
+**только при инициализации пустого data volume** (`postgres-data`). При последующих `up`/рестартах
+скрипт не запускается, и изменения в `init.sql` к существующей БД не применяются.
+
+Чтобы пересоздать локальную БД и заново применить `init.sql`:
+
+```powershell
+docker compose down -v                # ВНИМАНИЕ: удаляет volume postgres-data и ВСЕ локальные данные БД
+docker compose up -d postgres
+```
+
+### Строка подключения
+
+Ключ `ConnectionStrings:PostgreSql` (переменная окружения `ConnectionStrings__PostgreSql`).
+Проверяется при старте host: если пусто — приложение не запустится и назовёт ключ.
+
+- Приложение запущено из IDE (Debug) на хосте — `Host=localhost`:
+  `Host=localhost;Port=5432;Database=customchannel;Username=customchannel;Password=<ваш-локальный-пароль>`
+  Укажите её в `appsettings.Development.json` (не коммитится) или в переменной окружения.
+- Приложение запущено внутри того же Compose — hostname = имя сервиса `postgres`:
+  `Host=postgres;Port=5432;Database=customchannel;Username=customchannel;Password=...`
