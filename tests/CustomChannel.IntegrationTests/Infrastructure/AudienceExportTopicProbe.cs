@@ -4,46 +4,73 @@ using Google.Api.Gax;
 using Google.Api.Gax.Grpc;
 using Google.Cloud.PubSub.V1;
 using Grpc.Core;
+using Grpc.Net.Client;
 
 namespace CustomChannel.IntegrationTests.Infrastructure;
 
 /// <summary>
-/// A per-test subscription on the AudienceExport topic in the emulator. Created before the test sends its request,
-/// so it receives only messages published after that; deleted at the end of the test.
-/// The application publishes before it answers the HTTP request, so the messages are already in the emulator
-/// when <see cref="CollectAsync"/> is called; the collection window only catches unexpected extra messages.
+/// A per-test AudienceExport topic plus one subscription on it, in the shared emulator. Pass <see cref="TopicId"/>
+/// to <see cref="CustomChannelApiFactory"/> so that the application publishes into this topic only: parallel tests
+/// never see each other's messages (a subscription alone would not isolate them, every subscription on a shared topic
+/// gets a copy of every message).
+/// Created before the application starts and before the request is sent. The application publishes before it answers
+/// the HTTP request, so the messages are already in the emulator when <see cref="CollectAsync"/> is called; the
+/// collection window only catches unexpected extra messages.
+/// Disposal deletes the subscription, then the topic, then closes the gRPC channel; it is best effort and never hides
+/// the test's own failure.
 /// </summary>
 public sealed class AudienceExportTopicProbe : IAsyncDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
+    private readonly GrpcChannel _channel;
+    private readonly PublisherServiceApiClient _publisher;
     private readonly SubscriberServiceApiClient _subscriber;
+    private readonly TopicName _topic;
     private readonly SubscriptionName _subscription;
+    private bool _topicCreated;
+    private bool _subscriptionCreated;
 
-    private AudienceExportTopicProbe(SubscriberServiceApiClient subscriber, SubscriptionName subscription)
+    private AudienceExportTopicProbe(GrpcChannel channel)
     {
-        _subscriber = subscriber;
-        _subscription = subscription;
+        _channel = channel;
+        // The Gax clients are not disposable; both share this channel, which is disposed at the end.
+        _publisher = new PublisherServiceApiClientBuilder { CallInvoker = channel.CreateCallInvoker() }.Build();
+        _subscriber = new SubscriberServiceApiClientBuilder { CallInvoker = channel.CreateCallInvoker() }.Build();
+        TopicId = NewTopicId();
+        _topic = TopicName.FromProjectTopic(PubSubEmulatorSetup.ProjectId, TopicId);
+        _subscription = SubscriptionName.FromProjectSubscription(PubSubEmulatorSetup.ProjectId, $"probe-{Guid.NewGuid():N}");
     }
+
+    /// <summary>The test's own topic: the value for PubSub:AudienceExportTopicId.</summary>
+    public string TopicId { get; }
+
+    /// <summary>A unique topic ID. On its own (without a probe) the topic does not exist in the emulator.</summary>
+    public static string NewTopicId() => $"audience-export-{Guid.NewGuid():N}";
 
     public static async Task<AudienceExportTopicProbe> CreateAsync()
     {
-        SubscriberServiceApiClient subscriber = await new SubscriberServiceApiClientBuilder
+        // Plain-text HTTP/2 to the emulator only: no credentials, never Google Cloud.
+        // Testcontainers returns the endpoint with a scheme ("http://host:port"); a bare "host:port" is accepted too.
+        string endpoint = PubSubEmulatorSetup.EmulatorHost;
+        var probe = new AudienceExportTopicProbe(GrpcChannel.ForAddress(
+            endpoint.Contains("://", StringComparison.Ordinal) ? endpoint : $"http://{endpoint}"));
+        try
         {
-            Endpoint = PubSubEmulatorSetup.EmulatorHost,
-            ChannelCredentials = ChannelCredentials.Insecure,
-        }.BuildAsync();
+            await probe._publisher.CreateTopicAsync(probe._topic);
+            probe._topicCreated = true;
 
-        var subscription = SubscriptionName.FromProjectSubscription(
-            PubSubEmulatorSetup.ProjectId, $"probe-{Guid.NewGuid():N}");
+            await probe._subscriber.CreateSubscriptionAsync(probe._subscription, probe._topic, pushConfig: null, ackDeadlineSeconds: 60);
+            probe._subscriptionCreated = true;
 
-        await subscriber.CreateSubscriptionAsync(
-            subscription,
-            TopicName.FromProjectTopic(PubSubEmulatorSetup.ProjectId, PubSubEmulatorSetup.AudienceExportTopicId),
-            pushConfig: null,
-            ackDeadlineSeconds: 60);
-
-        return new AudienceExportTopicProbe(subscriber, subscription);
+            return probe;
+        }
+        catch
+        {
+            // Partially created: remove whatever exists and close the channel before rethrowing.
+            await probe.DisposeAsync();
+            throw;
+        }
     }
 
     /// <summary>Pulls (and acknowledges) everything that arrives during the window.</summary>
@@ -81,5 +108,33 @@ public sealed class AudienceExportTopicProbe : IAsyncDisposable
         return messages;
     }
 
-    public async ValueTask DisposeAsync() => await _subscriber.DeleteSubscriptionAsync(_subscription);
+    public async ValueTask DisposeAsync()
+    {
+        if (_subscriptionCreated)
+        {
+            await TryAsync(() => _subscriber.DeleteSubscriptionAsync(_subscription), $"delete subscription {_subscription}");
+            _subscriptionCreated = false;
+        }
+
+        if (_topicCreated)
+        {
+            await TryAsync(() => _publisher.DeleteTopicAsync(_topic), $"delete topic {_topic}");
+            _topicCreated = false;
+        }
+
+        _channel.Dispose();
+    }
+
+    // Cleanup must not replace the test's assertion failure; the emulator itself is discarded after the run anyway.
+    private static async Task TryAsync(Func<Task> action, string what)
+    {
+        try
+        {
+            await action();
+        }
+        catch (RpcException ex)
+        {
+            await TestContext.Progress.WriteLineAsync($"Pub/Sub probe cleanup: could not {what}: {ex.Status}");
+        }
+    }
 }

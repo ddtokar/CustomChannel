@@ -12,37 +12,23 @@ namespace CustomChannel.IntegrationTests.Campaigns;
 /// Integration tests without test doubles: HTTP boundary (WebApplicationFactory, real DI graph),
 /// real PostgreSQL (Testcontainers), real Pub/Sub Emulator (Testcontainers) and the application's own
 /// Internal API demo stub (fixed settings from configuration).
-/// Every test uses new GUIDs and its own emulator subscription, so tests do not share data.
+/// Every test uses new GUIDs, its own application instance and its own emulator topic + subscription,
+/// so tests do not share data and can run in parallel.
 /// </summary>
 [TestFixture]
 public sealed class StartCampaignApiTests
 {
     private const string StartUrl = "/api/campaigns/start";
 
-    private CustomChannelApiFactory _factory = null!;
-    private HttpClient _client = null!;
-
-    [OneTimeSetUp]
-    public void CreateClient()
-    {
-        _factory = new CustomChannelApiFactory();
-        _client = _factory.CreateClient();
-    }
-
-    [OneTimeTearDown]
-    public async Task DisposeClient()
-    {
-        _client.Dispose();
-        await _factory.DisposeAsync();
-    }
-
     [Test]
     public async Task Start_NewCampaign_Returns202_StoresTrackingAndSettings_PublishesAudienceExportMessage()
     {
         await using var topic = await AudienceExportTopicProbe.CreateAsync();
+        await using var factory = new CustomChannelApiFactory(topic.TopicId);
+        using HttpClient client = factory.CreateClient();
         var request = NewRequest(audience: "Loyal customers");
 
-        using HttpResponseMessage response = await _client.PostAsJsonAsync(StartUrl, request);
+        using HttpResponseMessage response = await client.PostAsJsonAsync(StartUrl, request);
 
         Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Accepted));
         var body = await response.Content.ReadFromJsonAsync<StartCampaignResponse>();
@@ -87,11 +73,13 @@ public sealed class StartCampaignApiTests
     public async Task Start_RepeatWhileInProgress_Returns200AlreadyInProgress_ChangesNothing_PublishesOnce()
     {
         await using var topic = await AudienceExportTopicProbe.CreateAsync();
+        await using var factory = new CustomChannelApiFactory(topic.TopicId);
+        using HttpClient client = factory.CreateClient();
         var first = NewRequest(audience: "Original audience");
         var repeated = first with { TargetedAudienceName = "Changed audience", UserCount = 999 };
 
-        using HttpResponseMessage firstResponse = await _client.PostAsJsonAsync(StartUrl, first);
-        using HttpResponseMessage repeatedResponse = await _client.PostAsJsonAsync(StartUrl, repeated);
+        using HttpResponseMessage firstResponse = await client.PostAsJsonAsync(StartUrl, first);
+        using HttpResponseMessage repeatedResponse = await client.PostAsJsonAsync(StartUrl, repeated);
 
         Assert.That(firstResponse.StatusCode, Is.EqualTo(HttpStatusCode.Accepted));
         Assert.That(repeatedResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK));
@@ -111,10 +99,12 @@ public sealed class StartCampaignApiTests
     public async Task Start_ConcurrentIdenticalRequests_RunTheFlowOnce()
     {
         await using var topic = await AudienceExportTopicProbe.CreateAsync();
+        await using var factory = new CustomChannelApiFactory(topic.TopicId);
+        using HttpClient client = factory.CreateClient();
         var request = NewRequest(audience: "Concurrent");
 
         HttpResponseMessage[] responses = await Task.WhenAll(
-            Enumerable.Range(0, 10).Select(_ => _client.PostAsJsonAsync(StartUrl, request)));
+            Enumerable.Range(0, 10).Select(_ => client.PostAsJsonAsync(StartUrl, request)));
 
         try
         {
@@ -137,11 +127,13 @@ public sealed class StartCampaignApiTests
     public async Task Start_RetryOfFailedCampaign_ReusesRecord_RunsStepsAgain()
     {
         await using var topic = await AudienceExportTopicProbe.CreateAsync();
+        await using var factory = new CustomChannelApiFactory(topic.TopicId);
+        using HttpClient client = factory.CreateClient();
         var request = NewRequest(audience: "New attempt audience");
         await CampaignTrackingTable.SeedAsync(
             request.TenantId!.Value, request.CampaignId!.Value, "Old attempt audience", "Failed", "previous_error: boom");
 
-        using HttpResponseMessage response = await _client.PostAsJsonAsync(StartUrl, request);
+        using HttpResponseMessage response = await client.PostAsJsonAsync(StartUrl, request);
 
         Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Accepted));
         var body = await response.Content.ReadFromJsonAsync<StartCampaignResponse>();
@@ -167,11 +159,13 @@ public sealed class StartCampaignApiTests
     public async Task Start_FinishedCampaign_Returns409_ChangesNothing_DoesNotPublish()
     {
         await using var topic = await AudienceExportTopicProbe.CreateAsync();
+        await using var factory = new CustomChannelApiFactory(topic.TopicId);
+        using HttpClient client = factory.CreateClient();
         var request = NewRequest(audience: "Changed audience");
         await CampaignTrackingTable.SeedAsync(
             request.TenantId!.Value, request.CampaignId!.Value, "Finished audience", "Finished");
 
-        using HttpResponseMessage response = await _client.PostAsJsonAsync(StartUrl, request);
+        using HttpResponseMessage response = await client.PostAsJsonAsync(StartUrl, request);
 
         Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.Conflict));
         var problem = await response.Content.ReadFromJsonAsync<ProblemDetails>();
@@ -189,11 +183,13 @@ public sealed class StartCampaignApiTests
     public async Task Start_SameCampaignIdForDifferentTenants_CreatesIndependentCampaigns()
     {
         await using var topic = await AudienceExportTopicProbe.CreateAsync();
+        await using var factory = new CustomChannelApiFactory(topic.TopicId);
+        using HttpClient client = factory.CreateClient();
         var tenantA = NewRequest(audience: "Tenant A audience");
         var tenantB = tenantA with { TenantId = Guid.NewGuid(), TargetedAudienceName = "Tenant B audience" };
 
-        using HttpResponseMessage responseA = await _client.PostAsJsonAsync(StartUrl, tenantA);
-        using HttpResponseMessage responseB = await _client.PostAsJsonAsync(StartUrl, tenantB);
+        using HttpResponseMessage responseA = await client.PostAsJsonAsync(StartUrl, tenantA);
+        using HttpResponseMessage responseB = await client.PostAsJsonAsync(StartUrl, tenantB);
 
         Assert.That(responseA.StatusCode, Is.EqualTo(HttpStatusCode.Accepted));
         Assert.That(responseB.StatusCode, Is.EqualTo(HttpStatusCode.Accepted));
@@ -211,9 +207,12 @@ public sealed class StartCampaignApiTests
     [Test]
     public async Task Start_InvalidRequest_Returns400_StoresNothing()
     {
+        // Rejected before any step runs: the topic is not created.
+        await using var factory = new CustomChannelApiFactory(AudienceExportTopicProbe.NewTopicId());
+        using HttpClient client = factory.CreateClient();
         var request = NewRequest(audience: " ") with { UserCount = -1 };
 
-        using HttpResponseMessage response = await _client.PostAsJsonAsync(StartUrl, request);
+        using HttpResponseMessage response = await client.PostAsJsonAsync(StartUrl, request);
 
         Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest));
         var body = await response.Content.ReadAsStringAsync();

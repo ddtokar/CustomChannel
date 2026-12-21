@@ -10,9 +10,13 @@ namespace CustomChannel.IntegrationTests.Infrastructure;
 /// Hosts the real application in memory with its real DI graph, pointed at the test containers:
 /// PostgreSQL (Testcontainers) and the Pub/Sub Emulator (PubSub:EmulatorHost — never Google Cloud).
 /// Environment "Testing" keeps the developer's appsettings.Development.json out of the tests.
+/// Every factory gets its own AudienceExport topic ID (usually <see cref="AudienceExportTopicProbe.TopicId"/>), so the
+/// application in one test never publishes into another test's topic. The value is added to configuration before the
+/// host starts; the publisher reads it from options on each publish.
 /// The Internal API is the application's own demo stub unless a test replaces it.
 /// </summary>
 public sealed class CustomChannelApiFactory(
+    string audienceExportTopicId,
     Action<IServiceCollection>? configureServices = null,
     IReadOnlyDictionary<string, string?>? settings = null)
     : WebApplicationFactory<Program>
@@ -31,7 +35,7 @@ public sealed class CustomChannelApiFactory(
             ["ConnectionStrings:PostgreSql"] = PostgreSqlContainerSetup.ConnectionString,
             ["PubSub:EmulatorHost"] = PubSubEmulatorSetup.EmulatorHost,
             ["PubSub:ProjectId"] = PubSubEmulatorSetup.ProjectId,
-            ["PubSub:AudienceExportTopicId"] = PubSubEmulatorSetup.AudienceExportTopicId,
+            ["PubSub:AudienceExportTopicId"] = audienceExportTopicId,
             ["MonolithApiStub:ChannelId"] = StubChannelId.ToString(),
             ["MonolithApiStub:BucketName"] = StubBucketName,
             ["MonolithApiStub:BucketSize"] = StubBucketSize.ToString(),

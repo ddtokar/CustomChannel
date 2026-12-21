@@ -26,7 +26,7 @@ public sealed class StartCampaignFailureTests
         // Double: the tracking insert throws (FailingStartTrackingRepository); its MarkFailedAsync is the real one.
         var monolith = new RecordingMonolithApiClient();
         await using var topic = await AudienceExportTopicProbe.CreateAsync();
-        await using var factory = new CustomChannelApiFactory(services =>
+        await using var factory = new CustomChannelApiFactory(topic.TopicId, services =>
         {
             FailingStartTrackingRepository.Decorate(services);
             services.AddSingleton<IMonolithApiClient>(monolith);
@@ -52,7 +52,8 @@ public sealed class StartCampaignFailureTests
                 Error.Failure("channel_settings_not_found", "The monolith has no channel settings for the campaign.")),
         };
         await using var topic = await AudienceExportTopicProbe.CreateAsync();
-        await using var factory = new CustomChannelApiFactory(services => services.AddSingleton<IMonolithApiClient>(monolith));
+        await using var factory = new CustomChannelApiFactory(
+            topic.TopicId, services => services.AddSingleton<IMonolithApiClient>(monolith));
         var request = StartCampaignApiTests.NewRequest(audience: "No settings");
 
         using HttpResponseMessage response = await factory.CreateClient().PostAsJsonAsync(StartUrl, request);
@@ -70,7 +71,7 @@ public sealed class StartCampaignFailureTests
         // Double: webhook_settings write throws (FailingWebhookSettingsRepository).
         var monolith = new RecordingMonolithApiClient();
         await using var topic = await AudienceExportTopicProbe.CreateAsync();
-        await using var factory = new CustomChannelApiFactory(services =>
+        await using var factory = new CustomChannelApiFactory(topic.TopicId, services =>
         {
             services.AddSingleton<IMonolithApiClient>(monolith);
             services.AddSingleton<IWebhookSettingsRepository, FailingWebhookSettingsRepository>();
@@ -88,11 +89,11 @@ public sealed class StartCampaignFailureTests
     [Test]
     public async Task Start_WhenPublishFails_MarksFailed_NotifiesMonolith_ReturnsPublishError()
     {
-        // Real failure: the configured topic does not exist in the emulator, so the real publisher gets NotFound.
+        // Real failure: the configured topic is never created in the emulator (no probe on purpose),
+        // so the real publisher gets NotFound.
         var monolith = new RecordingMonolithApiClient();
         await using var factory = new CustomChannelApiFactory(
-            services => services.AddSingleton<IMonolithApiClient>(monolith),
-            new Dictionary<string, string?> { ["PubSub:AudienceExportTopicId"] = "topic-that-does-not-exist" });
+            AudienceExportTopicProbe.NewTopicId(), services => services.AddSingleton<IMonolithApiClient>(monolith));
         var request = StartCampaignApiTests.NewRequest(audience: "Publish fails");
 
         using HttpResponseMessage response = await factory.CreateClient().PostAsJsonAsync(StartUrl, request);
@@ -115,7 +116,8 @@ public sealed class StartCampaignFailureTests
             ThrowOnSetFailed = true,
         };
         var logs = new CapturingLoggerProvider();
-        await using var factory = new CustomChannelApiFactory(services =>
+        // Step 2 fails, nothing is published: the unique topic is not created and would only fail a stray publish.
+        await using var factory = new CustomChannelApiFactory(AudienceExportTopicProbe.NewTopicId(), services =>
         {
             services.AddSingleton<IMonolithApiClient>(monolith);
             services.AddSingleton<ILoggerProvider>(logs);

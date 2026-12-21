@@ -79,8 +79,13 @@ Worker ──► Infrastructure ──► Application ──► Domain
 ## Тесты
 
 `tests/CustomChannel.IntegrationTests` — NUnit + `WebApplicationFactory<Program>` + Testcontainers:
-PostgreSQL (`postgres:17`, схема из `init.sql`) и Pub/Sub Emulator (`google-cloud-cli:595.0.0-emulators`, topic
-создаётся в фикстуре). Нужен запущенный Docker; Google Cloud и production-ресурсы не используются.
+PostgreSQL (`postgres:17`, схема из `init.sql`) и Pub/Sub Emulator (`google-cloud-cli:595.0.0-emulators`).
+Нужен запущенный Docker; Google Cloud и production-ресурсы не используются.
+
+Контейнеры общие на весь запуск, тесты выполняются параллельно (`Parallelization.cs`). Изоляция по данным:
+новые GUID в PostgreSQL, своя `CustomChannelApiFactory` на тест и свой topic `audience-export-{guid}` + subscription
+(`AudienceExportTopicProbe`), ID которого передаётся приложению в `PubSub:AudienceExportTopicId`. Общего topic нет:
+одна subscription не изолирует тесты, на общем topic каждая subscription получает копии чужих сообщений.
 
 ```powershell
 dotnet test CustomChannel.slnx
