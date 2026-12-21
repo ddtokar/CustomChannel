@@ -1,4 +1,4 @@
-using CustomChannel.Application.Messages;
+using CustomChannel.Application.Campaigns;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
@@ -31,7 +31,8 @@ public static class PostgreSqlServiceCollectionExtensions
         services.AddSingleton(provider =>
             NpgsqlDataSource.Create(provider.GetRequiredService<IOptions<PostgreSqlOptions>>().Value.ConnectionString));
 
-        services.AddSingleton<IReceivedMessageRepository, DapperReceivedMessageRepository>();
+        services.AddSingleton<ICampaignTrackingRepository, DapperCampaignTrackingRepository>();
+        services.AddSingleton<IWebhookSettingsRepository, DapperWebhookSettingsRepository>();
 
         return services;
     }

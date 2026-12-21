@@ -2,8 +2,9 @@
   <Folder Name="/src/">
     <Project Path="src/CustomChannel.Application/CustomChannel.Application.csproj" />
     <Project Path="src/CustomChannel.Domain/CustomChannel.Domain.csproj" />
+    <Project Path="src/CustomChannel.Infrastructure.MonolithApi/CustomChannel.Infrastructure.MonolithApi.csproj" />
+    <Project Path="src/CustomChannel.Infrastructure.PostgreSql/CustomChannel.Infrastructure.PostgreSql.csproj" />
     <Project Path="src/CustomChannel.Infrastructure.PubSub/CustomChannel.Infrastructure.PubSub.csproj" />
-    <Project Path="src/CustomChannel.Infrastructure/CustomChannel.Infrastructure.csproj" />
     <Project Path="src/CustomChannel.Worker/CustomChannel.Worker.csproj" />
   </Folder>
   <Folder Name="/tests/">

@@ -1,7 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <ProjectReference Include="..\CustomChannel.Application\CustomChannel.Application.csproj" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Google.Cloud.PubSub.V1" Version="3.40.0" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.15" />
     <PackageReference Include="Microsoft.Extensions.Options.ConfigurationExtensions" Version="10.0.15" />
   </ItemGroup>
 </Project>
