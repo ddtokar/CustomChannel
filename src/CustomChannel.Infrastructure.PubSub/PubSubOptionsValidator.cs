@@ -16,9 +16,9 @@ internal sealed class PubSubOptionsValidator : IValidateOptions<PubSubOptions>
             failures.Add(MissingKey(nameof(PubSubOptions.ProjectId)));
         }
 
-        if (string.IsNullOrWhiteSpace(options.SubscriptionId))
+        if (string.IsNullOrWhiteSpace(options.AudienceExportTopicId))
         {
-            failures.Add(MissingKey(nameof(PubSubOptions.SubscriptionId)));
+            failures.Add(MissingKey(nameof(PubSubOptions.AudienceExportTopicId)));
         }
 
         return failures.Count == 0
