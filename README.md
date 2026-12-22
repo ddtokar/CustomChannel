@@ -1,53 +1,53 @@
 # CustomChannel
 
-> **Статус:** HTTP API запуска кампании: tracking в PostgreSQL → настройки канала из Internal API
-> (**демо-заглушка**, настоящего клиента нет) → публикация запроса AudienceExport в Pub/Sub. Интеграционные тесты
-> на PostgreSQL и Pub/Sub Emulator. Ответы AudienceExport / Notification Service и статус `Finished` не реализованы.
+> **Status:** HTTP API for starting a campaign: tracking in PostgreSQL → channel settings from the Internal API
+> (**demo stub**, no real client) → publish an AudienceExport request to Pub/Sub. Integration tests use
+> PostgreSQL and the Pub/Sub Emulator. AudienceExport / Notification Service responses and the `Finished` status are not implemented.
 
-Решение на .NET 10 (LTS), построенное по Onion Architecture.
+A .NET 10 (LTS) solution built using Onion Architecture.
 
-## Структура каталогов
+## Directory structure
 
 ```
 CustomChannel.slnx
-Directory.Build.props        # общие настройки сборки (net10.0, Nullable, ImplicitUsings)
+Directory.Build.props        # shared build settings (net10.0, Nullable, ImplicitUsings)
 .editorconfig
 .gitignore
 src/
-  CustomChannel.Domain/          # ядро: сущности, доменные правила
-  CustomChannel.Application/     # сценарии использования, интерфейсы (порты)
-  CustomChannel.Infrastructure.PostgreSql/   # Dapper + Npgsql: репозитории campaign_tracking, webhook_settings
-  CustomChannel.Infrastructure.MonolithApi/  # Internal API монолита (сейчас только демо-заглушка)
-  CustomChannel.Infrastructure.PubSub/       # Google Pub/Sub: publisher AudienceExport
-  CustomChannel.Worker/          # точка входа, composition root, appsettings.json
+  CustomChannel.Domain/          # core: entities and domain rules
+  CustomChannel.Application/     # use cases and interfaces (ports)
+  CustomChannel.Infrastructure.PostgreSql/   # Dapper + Npgsql: campaign_tracking and webhook_settings repositories
+  CustomChannel.Infrastructure.MonolithApi/  # monolith Internal API (currently a demo stub only)
+  CustomChannel.Infrastructure.PubSub/       # Google Pub/Sub: AudienceExport publisher
+  CustomChannel.Worker/          # entry point, composition root, appsettings.json
 tests/
   CustomChannel.UnitTests/
   CustomChannel.IntegrationTests/
 ```
 
-## Слои Onion Architecture
+## Onion Architecture layers
 
-Зависимости направлены только внутрь:
+Dependencies point inward only:
 
 ```
 Worker ──► Infrastructure ──► Application ──► Domain
    └──────────────────────────►┘
 ```
 
-| Слой | Назначение | Ссылается на |
+| Layer | Purpose | References |
 |------|-----------|--------------|
-| **Domain** | Центр архитектуры: сущности, value objects, доменные правила. Не зависит ни от чего. | — |
-| **Application** | Сценарии использования и интерфейсы, которые нужны приложению от внешнего мира. | Domain |
-| **Infrastructure** | Конкретные реализации интерфейсов: работа с Pub/Sub, PostgreSQL, Cloud Storage. | Application, Domain |
-| **Worker** | Внешний слой: запуск процесса, конфигурация и сборка зависимостей (DI). | Application, Infrastructure |
+| **Domain** | Center of the architecture: entities, value objects, and domain rules. Has no dependencies. | — |
+| **Application** | Use cases and interfaces the application needs from the outside world. | Domain |
+| **Infrastructure** | Concrete interface implementations: Pub/Sub, PostgreSQL, and Cloud Storage. | Application, Domain |
+| **Worker** | Outer layer: process startup, configuration, and dependency composition (DI). | Application, Infrastructure |
 
-`CustomChannel.Infrastructure.PubSub` — отдельный адаптер Google Pub/Sub: только публикация запросов в AudienceExport.
-Входящие сообщения Pub/Sub приложение не читает.
-`CustomChannel.Worker` — ASP.NET Core host: HTTP API и composition root.
+`CustomChannel.Infrastructure.PubSub` is a separate Google Pub/Sub adapter. It only publishes requests to AudienceExport.
+The application does not read incoming Pub/Sub messages.
+`CustomChannel.Worker` is an ASP.NET Core host: HTTP API and composition root.
 
-## HTTP API: запуск кампании
+## HTTP API: start a campaign
 
-`POST /api/campaigns/start` (локально `http://localhost:5080`, профиль `CustomChannel.Worker`):
+`POST /api/campaigns/start` (locally: `http://localhost:5080`, `CustomChannel.Worker` profile):
 
 ```json
 {
@@ -59,141 +59,140 @@ Worker ──► Infrastructure ──► Application ──► Domain
 }
 ```
 
-| Ответ | Что подтверждает |
+| Response | What it confirms |
 |---|---|
-| `202 Accepted` (`outcome: Started` / `Restarted`) | Новая кампания или повтор после `Failed`: запись `InProgress`, настройки сохранены в `webhook_settings`, запрос AudienceExport принят брокером Pub/Sub. AudienceExport работу ещё не завершил |
-| `200 OK` (`outcome: AlreadyInProgress`) | Кампания уже обрабатывается; ничего не запущено и не изменено |
-| `409 Conflict` (`code: campaign_already_finished`) | Кампания в статусе `Finished`; ничего не изменено |
-| `400` | Запрос невалиден (ValidationProblem), ничего не сохранено |
-| `422` / `500` (`code` в ProblemDetails) | Шаг упал (ожидаемая / неожиданная ошибка); выполнена компенсация: локально `Failed` + запрос `Failed` в монолит (best effort). Повторный запрос перезапускает кампанию |
+| `202 Accepted` (`outcome: Started` / `Restarted`) | A new campaign or a retry after `Failed`: the `InProgress` record is stored, settings are saved to `webhook_settings`, and the AudienceExport request has been accepted by the Pub/Sub broker. AudienceExport has not completed its work yet. |
+| `200 OK` (`outcome: AlreadyInProgress`) | The campaign is already being processed; nothing is started or changed. |
+| `409 Conflict` (`code: campaign_already_finished`) | The campaign has status `Finished`; nothing is changed. |
+| `400` | The request is invalid (`ValidationProblem`); nothing is stored. |
+| `422` / `500` (`code` in ProblemDetails) | A step failed (expected / unexpected error); compensation was attempted: local status set to `Failed` + a `Failed` status request sent to the monolith (best effort). A subsequent request restarts the campaign. |
 
-Поток (`StartCampaignCommandHandler`, шаги — явные методы):
-1. `campaign_tracking`: атомарный upsert — нет записи → `InProgress`; `Failed` → снова `InProgress` с данными запроса;
-   `InProgress` / `Finished` → без изменений.
-2. Internal API (`IMonolithApiClient`, сейчас `StubMonolithApiClient`) → настройки канала → upsert в `webhook_settings`.
-3. Публикация `AudienceExportRequestMessage` в `PubSub:AudienceExportTopicId`.
+Flow (`StartCampaignCommandHandler`, steps are explicit methods):
+1. `campaign_tracking`: atomic upsert — no record → `InProgress`; `Failed` → back to `InProgress` with the request data;
+   `InProgress` / `Finished` → no changes.
+2. Internal API (`IMonolithApiClient`, currently `StubMonolithApiClient`) → channel settings → upsert into `webhook_settings`.
+3. Publish `AudienceExportRequestMessage` to `PubSub:AudienceExportTopicId`.
 
-Ошибка шага → компенсация в handler: `MarkFailedAsync` (локально) и `SetCampaignFailedAsync` (монолит);
-ошибки компенсации логируются отдельно, клиенту возвращается исходная ошибка шага.
+If a step fails, the handler runs compensation: `MarkFailedAsync` (locally) and `SetCampaignFailedAsync` (monolith);
+compensation errors are logged separately, and the original step error is returned to the client.
 
-## Тесты
+## Tests
 
 `tests/CustomChannel.IntegrationTests` — NUnit + `WebApplicationFactory<Program>` + Testcontainers:
-PostgreSQL (`postgres:17`, схема из `init.sql`) и Pub/Sub Emulator (`google-cloud-cli:595.0.0-emulators`).
-Нужен запущенный Docker; Google Cloud и production-ресурсы не используются.
+PostgreSQL (`postgres:17`, schema from `init.sql`) and Pub/Sub Emulator (`google-cloud-cli:595.0.0-emulators`).
+Docker must be running; Google Cloud and production resources are not used.
 
-Контейнеры общие на весь запуск, тесты выполняются параллельно (`Parallelization.cs`). Изоляция по данным:
-новые GUID в PostgreSQL, своя `CustomChannelApiFactory` на тест и свой topic `audience-export-{guid}` + subscription
-(`AudienceExportTopicProbe`), ID которого передаётся приложению в `PubSub:AudienceExportTopicId`. Общего topic нет:
-одна subscription не изолирует тесты, на общем topic каждая subscription получает копии чужих сообщений.
+Containers are shared for the whole test run; tests run in parallel (`Parallelization.cs`). Data is isolated using
+new GUIDs, a separate `CustomChannelApiFactory` per test, and a per-test topic named `audience-export-{guid}` with a subscription
+(`AudienceExportTopicProbe`). Its ID is passed to the application through `PubSub:AudienceExportTopicId`. There is no shared topic:
+a subscription does not isolate tests on a shared topic, because each subscription receives copies of messages published to that topic.
 
 ```powershell
 dotnet test CustomChannel.slnx
 ```
 
-## Локальные настройки и GCP credentials
+## Local settings and GCP credentials
 
-Шаблон настроек: `src/CustomChannel.Worker/appsettings.json`. В нём нет секретов:
-задан только `PubSub:ProjectId`, остальное пусто (`PubSub:AudienceExportTopicId`, `PubSub:EmulatorHost`,
-Cloud Storage bucket, строка подключения PostgreSQL).
-**Реальные значения в этот файл не вписывайте.**
+Settings template: `src/CustomChannel.Worker/appsettings.json`. It contains no secrets:
+only `PubSub:ProjectId` is set; the other values are empty (`PubSub:AudienceExportTopicId`, `PubSub:EmulatorHost`,
+Cloud Storage bucket, PostgreSQL connection string).
+**Do not put real values in this file.**
 
-Позже задавайте их так:
+Set values later as follows:
 
-- **Локальные значения:** `appsettings.Development.json` рядом с `appsettings.json`
-  (Generic Host загружает его, только если задано `DOTNET_ENVIRONMENT=Development`).
-  Файл исключён через `.gitignore`.
-- **Переменные окружения:** например `PubSub__ProjectId`, `PubSub__AudienceExportTopicId`,
-  `ConnectionStrings__PostgreSql`. Они перекрывают значения из JSON-файлов.
-  Файлы `.env` игнорируются Git; при необходимости можно добавить `.env.example` без секретов.
-- **GCP credentials:** локально используйте Application Default Credentials
-  (`gcloud auth application-default login`) либо переменную окружения
-  `GOOGLE_APPLICATION_CREDENTIALS` с путём к ключу **вне репозитория**. В облаке используйте
-  привязанный service account без файла ключа.
+- **Local values:** `appsettings.Development.json` next to `appsettings.json`
+  (the Generic Host loads it only when `DOTNET_ENVIRONMENT=Development` is set).
+  This file is excluded through `.gitignore`.
+- **Environment variables:** for example, `PubSub__ProjectId`, `PubSub__AudienceExportTopicId`,
+  `ConnectionStrings__PostgreSql`. They override values from JSON files.
+  `.env` files are ignored by Git; if needed, you can add a secret-free `.env.example`.
+- **GCP credentials:** locally, use Application Default Credentials
+  (`gcloud auth application-default login`) or the `GOOGLE_APPLICATION_CREDENTIALS` environment variable
+  pointing to a key file **outside the repository**. In the cloud, use an attached service account without a key file.
 
-Никогда не коммитьте пароли, токены, service account JSON и `.env` с секретами.
+Never commit passwords, tokens, service account JSON files, or `.env` files containing secrets.
 
-## Локальный PostgreSQL
+## Local PostgreSQL
 
-Таблицы (схема — `init.sql` в корне репозитория, доступ — Dapper + Npgsql):
+Tables (schema: `init.sql` in the repository root; access: Dapper + Npgsql):
 
-- `campaign_tracking` — кампании, запущенные монолитом; `UNIQUE (tenant_id, campaign_id)`,
-  статусы `InProgress` / `Failed` / `Finished`.
-- `webhook_settings` — настройки канала из Internal API (ChannelId, bucket, webhook URL); `UNIQUE (tenant_id, campaign_id)`,
-  внешний ключ на `campaign_tracking`.
+- `campaign_tracking` — campaigns started by the monolith; `UNIQUE (tenant_id, campaign_id)`,
+  statuses `InProgress` / `Failed` / `Finished`.
+- `webhook_settings` — channel settings from the Internal API (ChannelId, bucket, webhook URL); `UNIQUE (tenant_id, campaign_id)`,
+  foreign key to `campaign_tracking`.
 
-### Запуск
+### Start
 
-Пароль не хранится в репозитории. Задайте его в текущей сессии PowerShell (или в локальном `.env`
-рядом с `docker-compose.yml` — файл игнорируется Git) и запустите контейнер из корня репозитория:
+The password is not stored in the repository. Set it in the current PowerShell session (or in a local `.env`
+next to `docker-compose.yml` — this file is ignored by Git) and start the container from the repository root:
 
 ```powershell
-$env:POSTGRES_PASSWORD = "<ваш-локальный-пароль>"
+$env:POSTGRES_PASSWORD = "<your-local-password>"
 docker compose up -d postgres
-docker compose ps                     # статус контейнера
-docker compose logs postgres          # при первом старте в логе видно выполнение 001-init.sql
+docker compose ps                     # container status
+docker compose logs postgres          # on first startup, the log shows 001-init.sql being run
 docker compose exec postgres psql -U customchannel -d customchannel -c "\d campaign_tracking"
 ```
 
-Если volume был создан раньше, новых таблиц и статуса `Finished` в нём нет: пересоздайте БД (ниже)
-или выполните `init.sql` вручную — он идемпотентен (`CREATE TABLE IF NOT EXISTS`, пересоздание CHECK-ограничения
-статуса) и данные не удаляет:
+If the volume was created earlier, it does not contain the new tables or the `Finished` status: recreate the database (see below)
+or apply `init.sql` manually — it is idempotent (`CREATE TABLE IF NOT EXISTS`, status CHECK constraint is recreated)
+and does not delete data:
 
 ```powershell
 Get-Content init.sql | docker compose exec -T postgres psql -U customchannel -d customchannel
 ```
 
-### Когда применяется `init.sql`
+### When `init.sql` is applied
 
-`init.sql` смонтирован в `/docker-entrypoint-initdb.d`. Образ postgres выполняет такие скрипты
-**только при инициализации пустого data volume** (`postgres-data`). При последующих `up`/рестартах
-скрипт не запускается, и изменения в `init.sql` к существующей БД не применяются.
+`init.sql` is mounted in `/docker-entrypoint-initdb.d`. The postgres image runs scripts from this directory
+**only when initializing an empty data volume** (`postgres-data`). On later `up` commands or restarts,
+the script is not run, and changes to `init.sql` are not applied to the existing database.
 
-Чтобы пересоздать локальную БД и заново применить `init.sql`:
+To recreate the local database and apply `init.sql` again:
 
 ```powershell
-docker compose down -v                # ВНИМАНИЕ: удаляет volume postgres-data и ВСЕ локальные данные БД
+docker compose down -v                # WARNING: deletes the postgres-data volume and ALL local database data
 docker compose up -d postgres
 ```
 
-### Строка подключения
+### Connection string
 
-Ключ `ConnectionStrings:PostgreSql` (переменная окружения `ConnectionStrings__PostgreSql`).
-Проверяется при старте host: если пусто — приложение не запустится и назовёт ключ.
+Key: `ConnectionStrings:PostgreSql` (environment variable: `ConnectionStrings__PostgreSql`).
+It is checked when the host starts: if empty, the application will not start and will name the missing key.
 
-- Приложение запущено из IDE (Debug) на хосте — `Host=localhost`:
-  `Host=localhost;Port=5432;Database=customchannel;Username=customchannel;Password=<ваш-локальный-пароль>`
-  Укажите её в `appsettings.Development.json` (не коммитится) или в переменной окружения.
-- Приложение запущено внутри того же Compose — hostname = имя сервиса `postgres`:
+- Application launched from the IDE (Debug) on the host — use `Host=localhost`:
+  `Host=localhost;Port=5432;Database=customchannel;Username=customchannel;Password=<your-local-password>`
+  Set it in `appsettings.Development.json` (not committed) or as an environment variable.
+- Application launched inside the same Compose project — hostname = service name `postgres`:
   `Host=postgres;Port=5432;Database=customchannel;Username=customchannel;Password=...`
 
-## Локальный Pub/Sub Emulator
+## Local Pub/Sub Emulator
 
-Если задан `PubSub:EmulatorHost`, все Pub/Sub-клиенты подключаются только к эмулятору (без credentials)
-и никогда — к Google Cloud. В `appsettings.Development.json`: `"EmulatorHost": "localhost:8085"`,
-`"AudienceExportTopicId": "audience-export-requests"`. В `appsettings.json` (шаблон) оба значения пустые:
-имя production-topic не определено.
+If `PubSub:EmulatorHost` is set, all Pub/Sub clients connect only to the emulator (without credentials)
+and never to Google Cloud. In `appsettings.Development.json`: `"EmulatorHost": "localhost:8085"`,
+`"AudienceExportTopicId": "audience-export-requests"`. In `appsettings.json` (template), both values are empty:
+the production topic name has not been defined.
 
-Эмулятор хранит данные в памяти: после каждого старта topic нужно создать заново (REST API эмулятора).
-Для просмотра опубликованных сообщений создайте подписку и вытяните сообщения:
+The emulator stores data in memory: the topic must be created again after each start (using the emulator REST API).
+To view published messages, create a subscription and pull messages:
 
 ```powershell
 docker compose up -d pubsub-emulator
-$project = "customchannel-lab"   # PubSub:ProjectId из appsettings.Development.json
+$project = "customchannel-lab"   # PubSub:ProjectId from appsettings.Development.json
 Invoke-RestMethod -Method Put "http://localhost:8085/v1/projects/$project/topics/audience-export-requests"
 Invoke-RestMethod -Method Put "http://localhost:8085/v1/projects/$project/subscriptions/audience-export-debug" `
   -ContentType "application/json" -Body (@{ topic = "projects/$project/topics/audience-export-requests" } | ConvertTo-Json)
 
-# после POST /api/campaigns/start:
+# after POST /api/campaigns/start:
 $pulled = Invoke-RestMethod -Method Post "http://localhost:8085/v1/projects/$project/subscriptions/audience-export-debug:pull" `
   -ContentType "application/json" -Body '{"maxMessages":10}'
 $pulled.receivedMessages | ForEach-Object { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_.message.data)) }
 ```
 
-Без запущенного эмулятора или topic шаг 3 падает: кампания становится `Failed`, ответ `500 audience_export_publish_failed`.
+If the emulator or topic is not running/available, step 3 fails: the campaign becomes `Failed`, and the response is `500 audience_export_publish_failed`.
 
-## Internal API монолита — демо-заглушка
+## Monolith Internal API — demo stub
 
-`StubMonolithApiClient` (регистрируется явно `AddMonolithApiStub` в `Program.cs`) **не обращается к монолиту**:
-возвращает одинаковые настройки канала для всех кампаний (секция `MonolithApiStub`, значения по умолчанию в коде)
-и только пишет в лог запрос «установить Failed». Это не production-интеграция.
+`StubMonolithApiClient` (registered explicitly through `AddMonolithApiStub` in `Program.cs`) **does not call the monolith**:
+it returns the same channel settings for all campaigns (values from the `MonolithApiStub` section, with defaults in code)
+and only writes a log entry saying “set status to Failed”. This is not a production integration.
