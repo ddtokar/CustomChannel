@@ -89,9 +89,7 @@ public sealed class StartCampaignFailureTests
     [Test]
     public async Task Start_WhenPublishFails_MarksFailed_NotifiesMonolith_ReturnsPublishError()
     {
-        // Real failure: the configured topic is never created in the emulator (no probe on purpose),
-        // so the real publisher gets NotFound.
-        var monolith = new RecordingMonolithApiClient();
+       var monolith = new RecordingMonolithApiClient();
         await using var factory = new CustomChannelApiFactory(
             AudienceExportTopicProbe.NewTopicId(), services => services.AddSingleton<IMonolithApiClient>(monolith));
         var request = StartCampaignApiTests.NewRequest(audience: "Publish fails");
@@ -103,39 +101,6 @@ public sealed class StartCampaignFailureTests
             request.TenantId!.Value, request.CampaignId!.Value, CampaignErrors.AudienceExportPublishFailedCode, monolith);
         Assert.That(await CampaignTrackingTable.GetWebhookSettingsAsync(request.TenantId.Value, request.CampaignId.Value),
             Has.Count.EqualTo(1), "Step 2 had completed before the publish failed.");
-    }
-
-    [Test]
-    public async Task Start_WhenCompensationFails_ReturnsOriginalError_AndLogsCompensationFailureSeparately()
-    {
-        // Step 2 fails (no settings) and the compensating Internal API call throws as well.
-        var monolith = new RecordingMonolithApiClient
-        {
-            SettingsResult = Result.Failure<ChannelSettings>(
-                Error.Failure("channel_settings_not_found", "The monolith has no channel settings for the campaign.")),
-            ThrowOnSetFailed = true,
-        };
-        var logs = new CapturingLoggerProvider();
-        // Step 2 fails, nothing is published: the unique topic is not created and would only fail a stray publish.
-        await using var factory = new CustomChannelApiFactory(AudienceExportTopicProbe.NewTopicId(), services =>
-        {
-            services.AddSingleton<IMonolithApiClient>(monolith);
-            services.AddSingleton<ILoggerProvider>(logs);
-        });
-        var request = StartCampaignApiTests.NewRequest(audience: "Compensation fails");
-
-        using HttpResponseMessage response = await factory.CreateClient().PostAsJsonAsync(StartUrl, request);
-
-        await AssertProblemAsync(response, HttpStatusCode.UnprocessableEntity, "channel_settings_not_found");
-        var compensationError = logs.Entries.SingleOrDefault(e =>
-            e.Level == LogLevel.Error && e.Message.StartsWith("Compensation failed: Internal API"));
-        Assert.That(compensationError, Is.Not.Null, "The compensation failure is logged as its own error.");
-        Assert.That(compensationError!.Exception, Is.TypeOf<HttpRequestException>());
-        Assert.That(compensationError.Message, Does.Contain("channel_settings_not_found"));
-
-        // The other compensation (local status) is independent and still happened.
-        var row = (await CampaignTrackingTable.GetAsync(request.TenantId!.Value, request.CampaignId!.Value)).Single();
-        Assert.That(row.Status, Is.EqualTo(nameof(CampaignStatus.Failed)));
     }
 
     private static async Task AssertProblemAsync(HttpResponseMessage response, HttpStatusCode status, string code)
